@@ -2,8 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth-request";
 import {
   getBillingStatus,
-  getCheckoutSessionCustomer,
-  getEmailFromCheckoutSession,
+  getVerifiedCheckoutSessionForUser,
   linkStripeCustomerToUser,
 } from "@/lib/subscriber";
 
@@ -18,31 +17,31 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const email = await getEmailFromCheckoutSession(sessionId);
-  if (!email) {
-    return NextResponse.json({ error: "still_processing" }, { status: 404 });
-  }
-
   const user = await getAuthenticatedUser(req);
-  let linked = false;
-
-  if (user) {
-    const customerId = await getCheckoutSessionCustomer(sessionId);
-    if (customerId) {
-      linked = await linkStripeCustomerToUser(customerId, user.id);
-    }
+  if (!user) {
+    return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
 
-  const status = user
-    ? await getBillingStatus({
-        userId: user.id,
-        authEmail: user.email,
-        headerEmail: email,
-      })
-    : await getBillingStatus({ headerEmail: email });
+  const session = await getVerifiedCheckoutSessionForUser(sessionId, user.id);
+  if (!session) {
+    return NextResponse.json(
+      { error: "checkout_session_not_found" },
+      { status: 404 }
+    );
+  }
+
+  let linked = false;
+  if (session.customerId) {
+    linked = await linkStripeCustomerToUser(session.customerId, user.id);
+  }
+
+  const status = await getBillingStatus({
+    userId: user.id,
+    authEmail: user.email,
+  });
 
   return NextResponse.json({
-    email,
+    email: user.email,
     linked,
     ...status,
   });
