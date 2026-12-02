@@ -1,1 +1,29 @@
-import type { NextRequest } from "next/server";\nimport { createClient } from "@supabase/supabase-js";\n\nexport function getBearerToken(req: NextRequest): string | null {\n  const auth = req.headers.get("authorization");\n  if (!auth) return null;\n  const match = /^Bearer\\s+(.+)$/i.exec(auth.trim());\n  const token = match?.[1]?.trim();\n  return token || null;\n}\n\nexport type AuthenticatedUser = { id: string; email: string | null };\n\n/** Resolve the user only after Supabase verifies the JWT signature. */\nexport async function getAuthenticatedUser(req: NextRequest): Promise<AuthenticatedUser | null> {\n  const token = getBearerToken(req);\n  if (!token) return null;\n  const url = process.env.SUPABASE_URL?.trim();\n  const publishableKey = process.env.SUPABASE_PUBLISHABLE_KEY?.trim();\n  if (!url || !publishableKey) return null;\n  try {\n    const supabase = createClient(url, publishableKey);\n    const { data: { user }, error } = await supabase.auth.getUser(token);\n    if (error || !user?.id) return null;\n    return { id: user.id, email: user.email?.trim() ?? null };\n  } catch {\n    return null;\n  }\n}\n
+import type { NextRequest } from "next/server";
+import { createClient } from "@supabase/supabase-js";
+
+export function getBearerToken(req: NextRequest): string | null {
+  const auth = req.headers.get("authorization");
+  if (!auth) return null;
+  const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+  const token = match?.[1]?.trim();
+  return token || null;
+}
+
+export type AuthenticatedUser = { id: string; email: string | null };
+
+/** Resolve the user only after Supabase verifies the JWT signature. */
+export async function getAuthenticatedUser(req: NextRequest): Promise<AuthenticatedUser | null> {
+  const token = getBearerToken(req);
+  if (!token) return null;
+  const url = process.env.SUPABASE_URL?.trim();
+  const publishableKey = process.env.SUPABASE_PUBLISHABLE_KEY?.trim();
+  if (!url || !publishableKey) return null;
+  try {
+    const supabase = createClient(url, publishableKey);
+    const { data: { user }, error } = await supabase.auth.getUser(token);
+    if (error || !user?.id) return null;
+    return { id: user.id, email: user.email?.trim() ?? null };
+  } catch {
+    return null;
+  }
+}
