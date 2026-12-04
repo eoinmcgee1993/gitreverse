@@ -7,72 +7,11 @@ import {
   type BillingStatus,
 } from "@/lib/billing-config";
 import { getSupabase } from "@/lib/supabase";
-import { SUBSCRIBER_EMAIL_HEADER } from "@/lib/subscriber-constants";
-
-const VERIFY_RETRY_MS = 1500;
-const VERIFY_MAX_ATTEMPTS = 3;
-
-async function sleep(ms: number): Promise<void> {
-  await new Promise((r) => setTimeout(r, ms));
-}
 
 function getStripeClient(): Stripe | null {
   const key = process.env.STRIPE_SECRET_KEY?.trim();
   if (!key) return null;
   return new Stripe(key, { apiVersion: "2025-02-24.acacia" });
-}
-
-/** Resolves payer email from synced `stripe.checkout_sessions` (retries for webhook lag). */
-export async function getEmailFromCheckoutSession(
-  sessionId: string
-): Promise<string | null> {
-  const supabase = getSupabase();
-  if (!supabase) return null;
-
-  for (let attempt = 0; attempt < VERIFY_MAX_ATTEMPTS; attempt++) {
-    const { data, error } = await supabase.rpc(
-      "get_email_from_checkout_session",
-      { p_session_id: sessionId }
-    );
-    if (error) {
-      console.warn(
-        "[subscriber] get_email_from_checkout_session:",
-        error.message
-      );
-      if (attempt < VERIFY_MAX_ATTEMPTS - 1) await sleep(VERIFY_RETRY_MS);
-      continue;
-    }
-    const email = typeof data === "string" ? data.trim() : "";
-    if (email) return email;
-    if (attempt < VERIFY_MAX_ATTEMPTS - 1) await sleep(VERIFY_RETRY_MS);
-  }
-  return null;
-}
-
-/** Stripe customer id for a completed checkout session (synced table). */
-export async function getCheckoutSessionCustomer(
-  sessionId: string
-): Promise<string | null> {
-  const supabase = getSupabase();
-  if (!supabase) return null;
-
-  for (let attempt = 0; attempt < VERIFY_MAX_ATTEMPTS; attempt++) {
-    const { data, error } = await supabase.rpc("get_checkout_session_customer", {
-      p_session_id: sessionId,
-    });
-    if (error) {
-      console.warn(
-        "[subscriber] get_checkout_session_customer:",
-        error.message
-      );
-      if (attempt < VERIFY_MAX_ATTEMPTS - 1) await sleep(VERIFY_RETRY_MS);
-      continue;
-    }
-    const customerId = typeof data === "string" ? data.trim() : "";
-    if (customerId) return customerId;
-    if (attempt < VERIFY_MAX_ATTEMPTS - 1) await sleep(VERIFY_RETRY_MS);
-  }
-  return null;
 }
 
 async function queryBillingStatus(
@@ -82,12 +21,11 @@ async function queryBillingStatus(
   if (!supabase) return null;
   const trimmedUserId = input.userId?.trim() || null;
   const trimmedAuthEmail = input.authEmail?.trim() || null;
-  const trimmedHeaderEmail = input.headerEmail?.trim() || null;
 
   const { data, error } = await supabase.rpc("get_billing_status", {
     p_user_id: trimmedUserId,
     p_auth_email: trimmedAuthEmail,
-    p_header_email: trimmedHeaderEmail,
+    p_header_email: null,
   });
   if (error) {
     console.warn("[subscriber] get_billing_status:", error.message);
@@ -96,18 +34,6 @@ async function queryBillingStatus(
   return coerceBillingStatus(data);
 }
 
-/** Whether `email` has an active subscription in synced `stripe` tables. */
-export async function checkActiveSubscriber(
-  email: string
-): Promise<boolean | null> {
-  const trimmed = email.trim();
-  if (!trimmed) return false;
-  const status = await queryBillingStatus({ authEmail: trimmed });
-  if (!status) return null;
-  return status.subscribed;
-}
-
-/** Whether `userId` has an active subscription linked via Stripe customer metadata. */
 export async function checkActiveSubscriberByUserId(
   userId: string
 ): Promise<boolean | null> {
@@ -121,7 +47,6 @@ export async function checkActiveSubscriberByUserId(
 export type PremiumCheckInput = {
   userId?: string | null;
   authEmail?: string | null;
-  headerEmail?: string | null;
 };
 
 export async function getBillingStatus(
@@ -130,37 +55,64 @@ export async function getBillingStatus(
   return (await queryBillingStatus(input)) ?? buildDefaultBillingStatus();
 }
 
-/** Premium if user id is linked to an active sub, or any provided email has one. */
 export async function isPremium(input: PremiumCheckInput): Promise<boolean> {
   return (await getBillingStatus(input)).subscribed;
 }
 
-/** Resolve Premium from a request (JWT user id + auth email + optional header email). */
-export async function isPremiumFromRequest(
-  req: NextRequest
-): Promise<boolean> {
+/** Resolve entitlements only from the verified Supabase identity. */
+export async function isPremiumFromRequest(req: NextRequest): Promise<boolean> {
   const user = await getAuthenticatedUser(req);
-  const headerEmail = req.headers.get(SUBSCRIBER_EMAIL_HEADER)?.trim() ?? null;
-  return isPremium({
-    userId: user?.id ?? null,
-    authEmail: user?.email ?? null,
-    headerEmail,
-  });
+  if (!user) return false;
+  return isPremium({ userId: user.id, authEmail: user.email });
 }
 
 export async function getBillingStatusFromRequest(
   req: NextRequest
 ): Promise<BillingStatus> {
   const user = await getAuthenticatedUser(req);
-  const headerEmail = req.headers.get(SUBSCRIBER_EMAIL_HEADER)?.trim() ?? null;
-  return getBillingStatus({
-    userId: user?.id ?? null,
-    authEmail: user?.email ?? null,
-    headerEmail,
-  });
+  if (!user) return buildDefaultBillingStatus();
+  return getBillingStatus({ userId: user.id, authEmail: user.email });
 }
 
-/** Stamp `supabase_user_id` on a Stripe customer (live API; sync follows). */
+/**
+ * Verify a completed Stripe Checkout Session belongs to the authenticated
+ * Supabase user before linking its customer record.
+ */
+export async function getVerifiedCheckoutSessionForUser(
+  sessionId: string,
+  userId: string
+): Promise<{ customerId: string | null } | null> {
+  const stripe = getStripeClient();
+  if (!stripe) return null;
+
+  try {
+    const session = await stripe.checkout.sessions.retrieve(sessionId);
+    const sessionUserId =
+      session.metadata?.supabase_user_id ?? session.client_reference_id;
+    if (sessionUserId !== userId) return null;
+    if (session.status !== "complete") return null;
+    if (
+      session.payment_status !== "paid" &&
+      session.payment_status !== "no_payment_required"
+    ) {
+      return null;
+    }
+
+    const customerId =
+      typeof session.customer === "string"
+        ? session.customer
+        : session.customer?.id ?? null;
+    return { customerId };
+  } catch (err) {
+    console.warn(
+      "[subscriber] getVerifiedCheckoutSessionForUser:",
+      err instanceof Error ? err.message : String(err)
+    );
+    return null;
+  }
+}
+
+/** Stamp a verified Stripe customer with the authenticated Supabase user id. */
 export async function linkStripeCustomerToUser(
   customerId: string,
   userId: string
